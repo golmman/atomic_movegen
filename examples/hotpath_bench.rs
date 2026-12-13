@@ -23,7 +23,7 @@ use atomic_movegen::movegen::{generate_legal_with_state, generate_pseudo_legal};
 use atomic_movegen::types::MoveType;
 use atomic_movegen::{
     Board, CONFORMANCE_CASES, Color, Counts, EffectContext, EnPassantMode, LegalityContext, Move,
-    MoveList, PieceType, Setup, StateInfo,
+    MoveList, PieceType, Setup, Square, StateInfo,
 };
 use std::hint::black_box;
 use std::time::Instant;
@@ -250,6 +250,7 @@ struct CandidateEntry {
     effect: EffectContext,
     moves: Vec<(u8, Move)>,
     child_moves: Vec<(u8, Move)>,
+    rights_moves: Vec<(u8, Move)>,
 }
 
 fn class_mask(board: &Board, m: Move) -> u8 {
@@ -266,6 +267,40 @@ fn class_mask(board: &Board, m: Move) -> u8 {
         mask |= CLASS_COMMONER;
     }
     if mask == 0 { CLASS_QUIET } else { mask }
+}
+
+/// Castling-rights split flags for the wishlist-4 `W11` rows.
+const RIGHTS_ZERO: u8 = 1 << 0;
+const RIGHTS_NONZERO: u8 = 1 << 1;
+const RIGHTS_CAPTURE: u8 = 1 << 2;
+const RIGHTS_NON_CAPTURE: u8 = 1 << 3;
+const RIGHTS_HOME_TOUCH: u8 = 1 << 4;
+
+fn is_home_square(sq: Square) -> bool {
+    matches!(
+        sq,
+        Square::A1 | Square::E1 | Square::H1 | Square::A8 | Square::E8 | Square::H8
+    )
+}
+
+/// Classify a move for the rights split. `child_effect_with_occupancy` and
+/// `hash_after` are called with these flags already computed; nothing in a
+/// timed loop classifies a move.
+fn rights_mask(board: &Board, m: Move) -> u8 {
+    let mut mask = if board.castling_rights() == 0 {
+        RIGHTS_ZERO
+    } else {
+        RIGHTS_NONZERO
+    };
+    mask |= if board.is_capture(m) {
+        RIGHTS_CAPTURE
+    } else {
+        RIGHTS_NON_CAPTURE
+    };
+    if is_home_square(m.from_sq()) || is_home_square(m.to_sq()) {
+        mask |= RIGHTS_HOME_TOUCH;
+    }
+    mask
 }
 
 fn child_class_mask(board: &Board, m: Move) -> u8 {
@@ -309,6 +344,11 @@ fn candidate_entries(boards: &[Board]) -> Vec<CandidateEntry> {
             .iter()
             .map(|&m| (child_class_mask(board, m), m))
             .collect();
+        let rights_moves = pseudo
+            .as_slice()
+            .iter()
+            .map(|&m| (rights_mask(board, m), m))
+            .collect();
         entries.push(CandidateEntry {
             board: board.clone(),
             state,
@@ -318,6 +358,7 @@ fn candidate_entries(boards: &[Board]) -> Vec<CandidateEntry> {
             effect,
             moves,
             child_moves,
+            rights_moves,
         });
     }
     entries
@@ -797,6 +838,91 @@ fn print_children(name: &str, entries: &[CandidateEntry], rows: &ChildRows) {
     }
 }
 
+// --- castling-rights split (wishlist 4, W11) -------------------------------
+
+/// The compact rights split of the existing child-effect and key rows. The
+/// label is the row name; every label is measured against both
+/// `child_effect_with_occupancy` and `hash_after` in the same run.
+const RIGHTS_ROWS: [(&str, u8); 5] = [
+    ("rights-zero", RIGHTS_ZERO),
+    ("rights-nonzero", RIGHTS_NONZERO),
+    ("capture", RIGHTS_CAPTURE),
+    ("non-capture", RIGHTS_NON_CAPTURE),
+    ("home-touch", RIGHTS_HOME_TOUCH),
+];
+
+struct RightsRows {
+    calls: [usize; 5],
+    effect_occupancy: [f64; 5],
+    hash_after: [f64; 5],
+}
+
+fn measure_rights(entries: &[CandidateEntry], repeats: usize, passes: usize) -> RightsRows {
+    let mut rows = RightsRows {
+        calls: [0; 5],
+        effect_occupancy: [0.0; 5],
+        hash_after: [0.0; 5],
+    };
+    for (index, (_, mask)) in RIGHTS_ROWS.iter().enumerate() {
+        let calls: Vec<(usize, Move)> = entries
+            .iter()
+            .enumerate()
+            .flat_map(|(entry_index, entry)| {
+                entry
+                    .rights_moves
+                    .iter()
+                    .filter(|(flags, _)| *flags & mask != 0)
+                    .map(move |&(_, m)| (entry_index, m))
+            })
+            .collect();
+        rows.calls[index] = calls.len();
+        if calls.is_empty() {
+            continue;
+        }
+        rows.effect_occupancy[index] =
+            bench_child_calls(entries, &calls, repeats, passes, |entry, m| {
+                black_box(entry.board.child_effect_with_occupancy(
+                    m,
+                    entry.ctx.occupied(),
+                    entry.counts,
+                    EnPassantMode::Always,
+                ));
+            });
+        rows.hash_after[index] = bench_child_calls(entries, &calls, repeats, passes, |entry, m| {
+            black_box(entry.board.hash_after(m));
+        });
+    }
+    rows
+}
+
+fn print_rights(name: &str, entries: &[CandidateEntry], rows: &RightsRows) {
+    let moves: usize = entries.iter().map(|entry| entry.rights_moves.len()).sum();
+    let zero_nodes = entries
+        .iter()
+        .filter(|entry| entry.board.castling_rights() == 0)
+        .count();
+    println!();
+    println!(
+        "{name} castling-rights split: {} nodes ({zero_nodes} with no rights), {moves} moves",
+        entries.len()
+    );
+    println!(
+        "  {:<20} {:>10} {:>12} {:>12}",
+        "row", "calls", "effect-occ", "hash_after"
+    );
+    for (index, (label, _)) in RIGHTS_ROWS.iter().enumerate() {
+        let calls = rows.calls[index];
+        if calls == 0 {
+            println!("  {label:<20} {calls:>10}");
+            continue;
+        }
+        println!(
+            "  {:<20} {:>10} {:>9.2} ns {:>9.2} ns",
+            label, calls, rows.effect_occupancy[index], rows.hash_after[index]
+        );
+    }
+}
+
 // --- null-move rows (plan 4, W9) -------------------------------------------
 
 /// The downstream adapter shape: copy the pieces into a fresh `Setup`, set the
@@ -1086,6 +1212,12 @@ fn main() {
 
     let playout_child_rows = measure_children(&playout_candidates, repeats, passes);
     print_children("playouts", &playout_candidates, &playout_child_rows);
+
+    let corpus_rights_rows = measure_rights(&corpus_candidates, repeats, passes);
+    print_rights("corpus", &corpus_candidates, &corpus_rights_rows);
+
+    let playout_rights_rows = measure_rights(&playout_candidates, repeats, passes);
+    print_rights("playouts", &playout_candidates, &playout_rights_rows);
 
     let corpus_null_rows = measure_nulls(&corpus, repeats, passes);
     print_nulls("corpus", corpus.len(), &corpus_null_rows);

@@ -1355,8 +1355,7 @@ impl Board {
     /// Compute the Zobrist hash for the current board state without mutating `self`.
     pub(crate) fn recomputed_hash(&self) -> u64 {
         let mut h = 0u64;
-        for sq_idx in 0..64 {
-            let piece = self.squares[sq_idx];
+        for (sq_idx, &piece) in self.squares.iter().enumerate() {
             if piece != NO_PIECE {
                 let raw = piece.raw() as usize;
                 h ^= crate::zobrist::ZOBRIST.piece[sq_idx][raw];
@@ -3716,6 +3715,24 @@ pub(crate) fn piece_key(sq: Square, piece: Piece) -> u64 {
     piece_key_raw(sq, piece.raw())
 }
 
+/// Rights a move touching `sq` can lose.
+///
+/// The same table serves the origin rule and the capture-destination rule:
+/// moving off a home square and capturing on it clear exactly the same
+/// rights. Index 64 is [`Square::NONE`] and is deliberately zero, so a
+/// missing square is treated as “not a home square”, exactly as the previous
+/// comparison chain did.
+const CASTLING_RIGHTS_LOST: [u8; 65] = {
+    let mut table = [0u8; 65];
+    table[Square::A1 as usize] = WQ_CASTLE;
+    table[Square::E1 as usize] = WK_CASTLE | WQ_CASTLE;
+    table[Square::H1 as usize] = WK_CASTLE;
+    table[Square::A8 as usize] = BQ_CASTLE;
+    table[Square::E8 as usize] = BK_CASTLE | BQ_CASTLE;
+    table[Square::H8 as usize] = BK_CASTLE;
+    table
+};
+
 /// Pure castling-rights transition for one move, shared by
 /// [`Board::do_move`] and [`Board::hash_after`] so the mutating and the
 /// speculative paths cannot drift.
@@ -3725,6 +3742,14 @@ pub(crate) fn piece_key(sq: Square, piece: Piece) -> u64 {
 /// `post_blast` holds the piece on H1, A1, E1, H8, A8, E8 *after* the move
 /// (blast removals included); when `is_capture` is set, rights whose rook or
 /// commoner no longer occupies its home square are dropped.
+///
+/// The transition only clears bits, so zero rights stay zero and return
+/// immediately. A non-zero transition clears the origin square's rights with
+/// one [`CASTLING_RIGHTS_LOST`] load; on a capture it also clears the
+/// destination square's entry (the same table) and returns early if no rights
+/// remain before reading `post_blast`. The 65-entry table covers
+/// [`Square::NONE`] with a zero entry, so malformed input keeps the old
+/// no-op behavior instead of panicking.
 pub(crate) fn castling_rights_after(
     old_rights: u8,
     from: Square,
@@ -3732,35 +3757,18 @@ pub(crate) fn castling_rights_after(
     is_capture: bool,
     post_blast: &[Piece; 6],
 ) -> u8 {
-    let mut rights = old_rights;
+    if old_rights == 0 {
+        return 0;
+    }
 
-    // King side
-    if from == Square::E1
-        || from == Square::H1
-        || (is_capture && (to == Square::H1 || to == Square::E1))
-    {
-        rights &= !WK_CASTLE;
-    }
-    if from == Square::E1
-        || from == Square::A1
-        || (is_capture && (to == Square::A1 || to == Square::E1))
-    {
-        rights &= !WQ_CASTLE;
-    }
-    if from == Square::E8
-        || from == Square::H8
-        || (is_capture && (to == Square::H8 || to == Square::E8))
-    {
-        rights &= !BK_CASTLE;
-    }
-    if from == Square::E8
-        || from == Square::A8
-        || (is_capture && (to == Square::A8 || to == Square::E8))
-    {
-        rights &= !BQ_CASTLE;
-    }
+    let mut rights = old_rights & !CASTLING_RIGHTS_LOST[from as usize];
 
     if is_capture {
+        rights &= !CASTLING_RIGHTS_LOST[to as usize];
+        if rights == 0 {
+            return 0;
+        }
+
         let [h1, a1, e1, h8, a8, e8] = *post_blast;
         // Clear white king-side right if the H1 rook is gone.
         if rights & WK_CASTLE != 0 && h1 != make_piece(Color::White, PieceType::Rook) {
@@ -7913,6 +7921,363 @@ mod tests {
                 let expected = board.legal(m, &state);
                 assert_eq!(blind.legal(m), expected, "{fen} {m}: blind");
                 assert_eq!(aware.legal(m), expected, "{fen} {m}: aware");
+            }
+        }
+    }
+
+    /// The pre-`W11` body, kept only to prove the table-driven rewrite. It is
+    /// never called from production code.
+    fn castling_rights_after_reference(
+        old_rights: u8,
+        from: Square,
+        to: Square,
+        is_capture: bool,
+        post_blast: &[Piece; 6],
+    ) -> u8 {
+        let mut rights = old_rights;
+
+        // King side
+        if from == Square::E1
+            || from == Square::H1
+            || (is_capture && (to == Square::H1 || to == Square::E1))
+        {
+            rights &= !WK_CASTLE;
+        }
+        if from == Square::E1
+            || from == Square::A1
+            || (is_capture && (to == Square::A1 || to == Square::E1))
+        {
+            rights &= !WQ_CASTLE;
+        }
+        if from == Square::E8
+            || from == Square::H8
+            || (is_capture && (to == Square::H8 || to == Square::E8))
+        {
+            rights &= !BK_CASTLE;
+        }
+        if from == Square::E8
+            || from == Square::A8
+            || (is_capture && (to == Square::A8 || to == Square::E8))
+        {
+            rights &= !BQ_CASTLE;
+        }
+
+        if is_capture {
+            let [h1, a1, e1, h8, a8, e8] = *post_blast;
+            if rights & WK_CASTLE != 0 && h1 != make_piece(Color::White, PieceType::Rook) {
+                rights &= !WK_CASTLE;
+            }
+            if rights & WQ_CASTLE != 0 && a1 != make_piece(Color::White, PieceType::Rook) {
+                rights &= !WQ_CASTLE;
+            }
+            if rights & BK_CASTLE != 0 && h8 != make_piece(Color::Black, PieceType::Rook) {
+                rights &= !BK_CASTLE;
+            }
+            if rights & BQ_CASTLE != 0 && a8 != make_piece(Color::Black, PieceType::Rook) {
+                rights &= !BQ_CASTLE;
+            }
+            if rights & (WK_CASTLE | WQ_CASTLE) != 0
+                && e1 != make_piece(Color::White, PieceType::Commoner)
+            {
+                rights &= !(WK_CASTLE | WQ_CASTLE);
+            }
+            if rights & (BK_CASTLE | BQ_CASTLE) != 0
+                && e8 != make_piece(Color::Black, PieceType::Commoner)
+            {
+                rights &= !(BK_CASTLE | BQ_CASTLE);
+            }
+        }
+
+        rights
+    }
+
+    /// The six castling home squares in the `post_blast` array order, with the
+    /// piece that keeps the corresponding right alive.
+    const HOME_SLOTS: [(Square, Piece); 6] = [
+        (Square::H1, make_piece(Color::White, PieceType::Rook)),
+        (Square::A1, make_piece(Color::White, PieceType::Rook)),
+        (Square::E1, make_piece(Color::White, PieceType::Commoner)),
+        (Square::H8, make_piece(Color::Black, PieceType::Rook)),
+        (Square::A8, make_piece(Color::Black, PieceType::Rook)),
+        (Square::E8, make_piece(Color::Black, PieceType::Commoner)),
+    ];
+
+    fn post_none_removed() -> [Piece; 6] {
+        [
+            HOME_SLOTS[0].1,
+            HOME_SLOTS[1].1,
+            HOME_SLOTS[2].1,
+            HOME_SLOTS[3].1,
+            HOME_SLOTS[4].1,
+            HOME_SLOTS[5].1,
+        ]
+    }
+
+    /// `emptied` bit `i` means home slot `i` was removed by the blast.
+    fn post_subset(emptied: u8) -> [Piece; 6] {
+        let mut post = post_none_removed();
+        for (slot, entry) in post.iter_mut().enumerate() {
+            if emptied & (1 << slot) != 0 {
+                *entry = NO_PIECE;
+            }
+        }
+        post
+    }
+
+    /// One wrong piece in `slot`: a wrong color when `wrong_color`, otherwise a
+    /// wrong type.
+    fn post_wrong(slot: usize, wrong_color: bool) -> [Piece; 6] {
+        let mut post = post_none_removed();
+        let correct = HOME_SLOTS[slot].1;
+        let color = correct.color().expect("home slot has a color");
+        post[slot] = if wrong_color {
+            make_piece(
+                color.flip(),
+                correct.type_of().expect("home slot has a type"),
+            )
+        } else {
+            make_piece(color, PieceType::Knight)
+        };
+        post
+    }
+
+    fn square_from_index(index: u8) -> Square {
+        Square::from_u8(index)
+    }
+
+    #[test]
+    fn castling_rights_lost_table_entries() {
+        assert_eq!(CASTLING_RIGHTS_LOST.len(), 65);
+        assert_eq!(CASTLING_RIGHTS_LOST[Square::NONE as usize], 0);
+        for (index, value) in CASTLING_RIGHTS_LOST.iter().enumerate() {
+            let expected = match square_from_index(index as u8) {
+                Square::A1 => WQ_CASTLE,
+                Square::E1 => WK_CASTLE | WQ_CASTLE,
+                Square::H1 => WK_CASTLE,
+                Square::A8 => BQ_CASTLE,
+                Square::E8 => BK_CASTLE | BQ_CASTLE,
+                Square::H8 => BK_CASTLE,
+                _ => 0,
+            };
+            assert_eq!(*value, expected, "table entry {index}");
+        }
+    }
+
+    #[test]
+    fn castling_rights_after_matches_reference_exhaustively() {
+        let nothing_removed = post_none_removed();
+        let all_removed = [NO_PIECE; 6];
+
+        // Origin and capture-destination rules, every rights value and every
+        // square (64 == `Square::NONE`), with two post-blast arrays.
+        for old in 0u8..16 {
+            for from in 0u8..=64 {
+                for to in 0u8..=64 {
+                    for capture in [false, true] {
+                        for post in [&nothing_removed, &all_removed] {
+                            let from = square_from_index(from);
+                            let to = square_from_index(to);
+                            assert_eq!(
+                                castling_rights_after(old, from, to, capture, post),
+                                castling_rights_after_reference(old, from, to, capture, post),
+                                "old={old} from={from:?} to={to:?} capture={capture}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Every subset of the six home squares emptied on a capture.
+        for old in 0u8..16 {
+            for from in 0u8..=64 {
+                for to in 0u8..=64 {
+                    for emptied in 0u8..64 {
+                        let post = post_subset(emptied);
+                        let from = square_from_index(from);
+                        let to = square_from_index(to);
+                        assert_eq!(
+                            castling_rights_after(old, from, to, true, &post),
+                            castling_rights_after_reference(old, from, to, true, &post),
+                            "old={old} from={from:?} to={to:?} emptied={emptied:06b}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // One wrong piece at a time in each home slot (wrong color and wrong
+        // type), to exercise each cascade branch independently.
+        for slot in 0..6 {
+            for wrong_color in [false, true] {
+                let post = post_wrong(slot, wrong_color);
+                for old in 0u8..16 {
+                    for from in 0u8..=64 {
+                        for to in 0u8..=64 {
+                            let from = square_from_index(from);
+                            let to = square_from_index(to);
+                            assert_eq!(
+                                castling_rights_after(old, from, to, true, &post),
+                                castling_rights_after_reference(old, from, to, true, &post),
+                                "old={old} from={from:?} to={to:?} slot={slot} wrong_color={wrong_color}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn castling_rights_after_zero_rights_stays_zero() {
+        let posts = [post_none_removed(), [NO_PIECE; 6], post_subset(0b111111)];
+        for from in 0u8..=64 {
+            for to in 0u8..=64 {
+                for capture in [false, true] {
+                    for post in &posts {
+                        assert_eq!(
+                            castling_rights_after(
+                                0,
+                                square_from_index(from),
+                                square_from_index(to),
+                                capture,
+                                post
+                            ),
+                            0,
+                            "zero rights must stay zero"
+                        );
+                    }
+                }
+            }
+        }
+        // A board with no rights never gains any.
+        assert_eq!(
+            castling_rights_after(0, Square::E1, Square::E1, true, &post_none_removed()),
+            0
+        );
+    }
+
+    #[test]
+    fn castling_rights_after_quiet_origin_rules() {
+        let all = WK_CASTLE | WQ_CASTLE | BK_CASTLE | BQ_CASTLE;
+        let post = [NO_PIECE; 6];
+        assert_eq!(
+            castling_rights_after(all, Square::E1, Square::D1, false, &post),
+            BK_CASTLE | BQ_CASTLE
+        );
+        assert_eq!(
+            castling_rights_after(all, Square::H1, Square::G1, false, &post),
+            WQ_CASTLE | BK_CASTLE | BQ_CASTLE
+        );
+        assert_eq!(
+            castling_rights_after(all, Square::A1, Square::B1, false, &post),
+            WK_CASTLE | BK_CASTLE | BQ_CASTLE
+        );
+        assert_eq!(
+            castling_rights_after(all, Square::E8, Square::D8, false, &post),
+            WK_CASTLE | WQ_CASTLE
+        );
+        assert_eq!(
+            castling_rights_after(all, Square::H8, Square::G8, false, &post),
+            WK_CASTLE | WQ_CASTLE | BQ_CASTLE
+        );
+        assert_eq!(
+            castling_rights_after(all, Square::A8, Square::B8, false, &post),
+            WK_CASTLE | WQ_CASTLE | BK_CASTLE
+        );
+        // A quiet move touching no home square leaves every right.
+        assert_eq!(
+            castling_rights_after(all, Square::D4, Square::D5, false, &post),
+            all
+        );
+    }
+
+    #[test]
+    fn castling_rights_after_capture_destination_rules() {
+        let all = WK_CASTLE | WQ_CASTLE | BK_CASTLE | BQ_CASTLE;
+        let post = post_none_removed();
+        for (to, expected) in [
+            (Square::H1, WQ_CASTLE | BK_CASTLE | BQ_CASTLE),
+            (Square::A1, WK_CASTLE | BK_CASTLE | BQ_CASTLE),
+            (Square::E1, BK_CASTLE | BQ_CASTLE),
+            (Square::H8, WK_CASTLE | WQ_CASTLE | BQ_CASTLE),
+            (Square::A8, WK_CASTLE | WQ_CASTLE | BK_CASTLE),
+            (Square::E8, WK_CASTLE | WQ_CASTLE),
+        ] {
+            assert_eq!(
+                castling_rights_after(all, Square::D4, to, true, &post),
+                expected,
+                "capture on {to:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn castling_rights_after_blast_cascade() {
+        let all = WK_CASTLE | WQ_CASTLE | BK_CASTLE | BQ_CASTLE;
+        let post = post_none_removed();
+        for (slot, expected) in [
+            (0, WQ_CASTLE | BK_CASTLE | BQ_CASTLE),
+            (1, WK_CASTLE | BK_CASTLE | BQ_CASTLE),
+            (2, BK_CASTLE | BQ_CASTLE),
+            (3, WK_CASTLE | WQ_CASTLE | BQ_CASTLE),
+            (4, WK_CASTLE | WQ_CASTLE | BK_CASTLE),
+            (5, WK_CASTLE | WQ_CASTLE),
+        ] {
+            assert_eq!(
+                castling_rights_after(all, Square::D4, Square::D5, true, &post_subset(1 << slot)),
+                expected,
+                "blast empties home slot {slot}"
+            );
+        }
+        // A capture whose blast leaves the home pieces intact keeps the rights.
+        assert_eq!(
+            castling_rights_after(all, Square::D4, Square::D5, true, &post),
+            all
+        );
+    }
+
+    #[test]
+    fn castling_rights_after_none_squares_are_no_ops() {
+        let all = WK_CASTLE | WQ_CASTLE | BK_CASTLE | BQ_CASTLE;
+        let post = [NO_PIECE; 6];
+        assert_eq!(
+            castling_rights_after(all, Square::NONE, Square::D4, false, &post),
+            all
+        );
+        assert_eq!(
+            castling_rights_after(all, Square::D4, Square::NONE, false, &post),
+            all
+        );
+        assert_eq!(
+            castling_rights_after(all, Square::NONE, Square::NONE, true, &post_none_removed()),
+            all
+        );
+        assert_eq!(
+            castling_rights_after(all, Square::D4, Square::NONE, true, &post_none_removed()),
+            all
+        );
+    }
+
+    #[test]
+    fn castling_rights_after_preserves_unknown_bits_and_is_subset() {
+        let unknown = 0b1010_0000;
+        let rights = unknown | WK_CASTLE | BQ_CASTLE;
+        for from in 0u8..=64 {
+            for to in 0u8..=64 {
+                for capture in [false, true] {
+                    for post in [post_none_removed(), post_subset(0b111111)] {
+                        let from = square_from_index(from);
+                        let to = square_from_index(to);
+                        let new = castling_rights_after(rights, from, to, capture, &post);
+                        assert_eq!(new & !rights, 0, "result must be a subset");
+                        assert_eq!(
+                            new & unknown,
+                            unknown,
+                            "non-castling bits must survive from={from:?} to={to:?}"
+                        );
+                    }
+                }
             }
         }
     }
