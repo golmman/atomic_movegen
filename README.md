@@ -238,7 +238,7 @@ Add `atomic-movegen` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-atomic-movegen = "2.11.0"
+atomic-movegen = "2.11.1"
 ```
 
 ```rust

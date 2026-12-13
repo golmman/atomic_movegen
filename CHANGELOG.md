@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.11.1] - 2026-12-13
+
+Wishlist-4 patch release: the crate-private castling-rights fast path (`W11`).
+No public API, legality answer, perft value, move order, FEN output,
+terminality answer, `Always`/`Legal` key, or `ZOBRIST_VERSION` changes. The
+measurement is same-host only; this release makes no claim about a downstream
+search tree, a `.pvr`, proof acceptance, or another machine's wall clock.
+`W11` remains open because the wishlist's local `child_effect_with_occupancy`
+absolute target was not met, even though the relative gate passed.
+
+### Changed
+
+- The shared castling-rights transition now returns `0` immediately when the
+  old rights are zero and uses one 65-entry square-indexed table for both the
+  origin square and the capture destination. On a capture it returns early
+  before the post-blast cascade when no rights remain; the cascade itself is
+  unchanged. The table covers `Square::NONE` with a zero entry, so malformed
+  input keeps the old no-op behavior. The helper stays crate-private and its
+  signature and call sites are unchanged. The exhaustive reference test
+  (`5,408,000` comparisons), the new `tests/castling_rights.rs` differential
+  (`15,021` positions, `285,648` candidates) and the existing child/effect
+  suites find no difference, and perft remains 41/41 at depths 5 and 6.
+
+  On this host the helper's measurement-only out-of-line self instructions
+  fall from `20.60` to `10.58` per call (`-48.6%`). The shipped probe's whole
+  `child 20 3` count falls from `2,526,210` to `2,297,022` Ir (`-9.1%`) with
+  default features and from `2,465,531` to `2,281,431` Ir (`-7.5%`) with
+  `unsafe-optimizations`. In the same session the fixed ten-FEN probe measures
+  `child`/`hash`/`do-move` at `0.867x`/`0.837x`/`0.805x` (default) and
+  `0.867x`/`0.803x`/`0.806x` (`unsafe-optimizations`) of the 2.11.0 baseline.
+  Perft depth-5 medians are `6.089 s` to `6.012 s` and depth 6 is `179.0 s` to
+  `175.4 s` (default). These figures are local diagnostics, not a portable or
+  downstream performance claim.
+
 ## [2.11.0] - 2026-11-20
 
 Wishlist-3 release: the additive, opt-in evasion-aware candidate legality
